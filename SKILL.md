@@ -16,7 +16,7 @@ license: MIT
 
 The method behind two ports to a pair of 100 W Turing cards (Tesla T10, sm_75):
 
-- **A text-to-video pipeline** (LTX-2.5 in ComfyUI) went from 220 s to 84 s per 5 s clip. On the four Pascal cards it ran on before, the same clip took 255 s.
+- **A text-to-video pipeline** (LTX-2.5 in ComfyUI) went from 220 s to 76 s per 5 s clip over two passes. On the four Pascal cards it ran on before, the same clip took 255 s.
 - **An LLM server** (SGLang with GGUF models) went from 6.5 to 40 tok/s on a model that did not fit on the cards.
 
 Neither came from one big idea. Each was a ladder of 10-15 measured steps, plus as many ideas that were tried, measured and dropped.
@@ -65,13 +65,13 @@ Instrument the whole pipeline, not just the model: model loads and unloads, text
 
 In the video port this showed that model loads, the text encoder and the VAE together cost as much as the denoiser people wanted to optimize.
 
-For each heavy stage, add a per-block microbenchmark at the real shapes, split by component: linears, attention, collectives, and everything else (norms, elementwise ops, Python). The "everything else" row is routinely a third of the time and invisible in a model-level profile.
+For each heavy stage, add a per-block microbenchmark at the real shapes, split by component: linears, attention, collectives, and everything else (norms, elementwise ops, Python). The "everything else" row is routinely a third of the time and invisible in a model-level profile. Use the project's own timers where it has them. Profile only steady-state calls, and confirm each category from kernel names, since labels lag the code (`scripts/kernel_profile.py`).
 
 ### 4. List the options per stage, estimate, rank
 
 For every stage, write the options next to what is used now, with:
 
-- **The ceiling.** What would this stage cost if it ran at the card's peak? Use FLOPs over peak, bytes over bandwidth, or disk bytes over read speed. A stage far above its ceiling is a candidate; one near it needs a different algorithm, not tuning. Under a power cap, use throughput per MHz times the stage's busy clock, since a GEMM loop's "sustained peak" can sit below what GEMMs reach inside a real block (`references/hardware.md` §1). For LLM serving, `references/levers-llm-serving.md` §1 has the arithmetic: decode bytes per token (experts, KV and drafting included) and prefill FLOPs.
+- **The ceiling.** What would this stage cost if it ran at the card's peak? Use FLOPs over peak, bytes over bandwidth, collective bytes over measured link bandwidth, or disk bytes over read speed. A stage far above its ceiling is a candidate; one near it needs a different algorithm, not tuning. Under a power cap, use throughput per MHz times the stage's busy clock, since a GEMM loop's "sustained peak" can sit below what GEMMs reach inside a real block (`references/hardware.md` §1). For LLM serving, `references/levers-llm-serving.md` §1 has the arithmetic: decode bytes per token (experts, KV and drafting included) and prefill FLOPs.
 - **The expected gain** in seconds of the whole run, not percent of the stage. For a lever aimed at one cost, bound it first: remove that cost (wrong output, real timing) and time what is left. No lever on that cost can save more.
 - **Whether the stage is power-bound.** Power at the cap with utilization near 100% for the whole stage (`scripts/monitor_summary.py` lists these stretches). There, time follows energy: rank levers by work removed, not work hidden, and prove overlap or concurrency levers in the full run (`references/hardware.md` §4).
 - **The cost** of the change, and its risk to accuracy.
@@ -117,10 +117,11 @@ Stop a stage when its remaining levers cost more than they save. Say so in the l
 
 Read `references/measurement.md` before the first benchmark. The short version:
 
-- **Pair your measurements.** Interleave A and B in one process (A B A B), report medians, and sample the SM clock with each timing. A run ten minutes later on a warmer card is not a comparison. `scripts/ab_timer.py` does this for PyTorch callables. `scripts/gpu_monitor.sh` logs clocks, power and temperature during a whole run, and `scripts/monitor_summary.py` gives the busy-time clock to quote.
+- **Pair your measurements.** Interleave A and B in one process (A B A B), report medians, and sample the SM clock with each timing. A run ten minutes later on a warmer card is not a comparison. `scripts/ab_timer.py` does this for PyTorch callables, on one card or several. `scripts/gpu_monitor.sh` logs clocks, power and temperature during a whole run, and `scripts/monitor_summary.py` gives the busy-time clock to quote.
 - **Use real inputs.** A random latent put an int8 VAE path at 50 dB; a real one at 64. Random attention keys set a 24k-key limit that real prompts, whose neighbouring rows share keys, never needed.
 - **Compare at the right layer.** A 77 dB frame difference becomes ~45 dB after H.264 encoding, and nondeterministic cuDNN audio decodes differ after AAC. Compare decoded frames, not mp4s. For LLMs, perplexity only tests the prompt path. Decode kernels need decode-vs-reread or edit-task checks.
 - **Check the output of speed benchmarks.** Garbage text gives perfect draft acceptance and record tok/s.
+- **Check the host and the page cache before whole runs.** A background build moved one baseline by 13%, and a model file left in page cache turned a passing cold load into a host-wide OOM.
 - **Under a power cap, memory traffic costs clock, and hidden work is not saved work.** Kernel variants with less DRAM traffic ran 200-300 MHz faster on the same card. An overlap that won 3-10% in a short benchmark won under 1% in the full run, where the card sat at its cap.
 - **A green test suite and "it's blocked" are both claims.** Run one real sample through the real path before calling a feature done. Before calling a step blocked, push it as far as it goes without the missing piece.
 
@@ -133,7 +134,7 @@ Read `references/measurement.md` before the first benchmark. The short version:
 
 ## Worked examples
 
-- `references/case-study-video-generation.md`: LTX-2.5 text-to-video on 2× T10, 220 → 84 s. Every step with its numbers, the order they came in, and what was dropped.
+- `references/case-study-video-generation.md`: LTX-2.5 text-to-video on 2× T10, 220 → 76 s in two passes. Every step with its numbers, the order they came in, and what was dropped. The second pass, by a fresh session following this skill, shows where power-bound stages stop the big levers.
 - `references/case-study-llm-serving.md`: SGLang with GGUF models on 2× T10. Turing fixes, int8 experts, KV in host RAM with a hot cache, and drafting.
 
 ## Skills to hand off to

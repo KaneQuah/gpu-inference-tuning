@@ -29,6 +29,7 @@ At a fixed power cap, anything that uses power lowers the clock for everything e
 
 - DRAM traffic costs clock. Attention-kernel builds with less key/value traffic ran 200-300 MHz faster on the same card. A change that cuts bytes can win twice: less waiting, and a higher clock.
 - int8 matmul draws less power than fp16 at the same throughput, so it sustained a higher clock (735 vs 585 MHz).
+- Short benchmarks don't reach steady power. Bursts of a few hundred milliseconds run with headroom the full run won't have, so they overstate levers that overlap work. Confirm those in the full run (`hardware.md` §4).
 - A faster kernel can make the next stage slower, because the card heats sooner. Compare the stage you changed, and look at the others for collateral effects.
 
 ## 3. Synchronize, warm up, and time the right thing
@@ -37,6 +38,8 @@ At a fixed power cap, anything that uses power lowers the clock for everything e
 - Run each variant once before timing. The first call pays for JIT compilation, autotuning, cuBLAS handle creation and allocator growth.
 - Time at the real shapes. GEMM tile choice, attention block choice and occupancy all change with shape. The best int8 GEMM tile for one shape was the worst for another.
 - When a pipeline stage is a mix of things, split it: linears, attention, collectives, elementwise ops. The elementwise share is usually what nobody looked at.
+- Profile only steady-state calls, and confirm categories from kernel names (`hardware.md` §7).
+- Sanity-check a microbenchmark against its hardware limit before trusting it. A peer-copy benchmark ran at half the link's speed because both directions were issued on one stream, and for a while the ledger said copy engines lost to NCCL.
 
 ## 4. Real inputs, not random ones
 
@@ -61,6 +64,8 @@ A drafting bug produced "!!!!" for long prompts, and the drafter predicted it pe
 
 - Whole-pipeline times moved ±1-3 s (±2-3%) between runs of the same settings. Don't attribute a gain smaller than that without stage timings that show where it came from.
 - Model-load times vary with the page cache and host memory pressure. A 1.2 s difference in text-encoder load showed up as "gain" in one run.
+- **Check the host before every whole run, and record it with the result:** load average, `/proc/pressure/io` and `/proc/pressure/memory`, other processes' disk reads (`/proc/<pid>/io`), free memory. A driver build running in the background made one baseline 13% slow (the decode's CPU tail 0.3 → 8 s). Another service streaming ~1 GB/s from the same NVMe cut model reads to a quarter.
+- **Page-cache state is part of a cold measurement.** A cold load took 7.0 s from disk and 2.9 s with the file still cached, and only the cached case ran the host out of memory. Record which model files are cached, and drop them on purpose before cold runs (`posix_fadvise(POSIX_FADV_DONTNEED)` per file, or the cgroup's `memory.reclaim`), so every cold time includes the disk read.
 - For anything sampled (LLM outputs at temperature > 0, quality scores), run n ≥ 5 and report the spread. A 15-point spread on byte-identical prompts was observed in one scoring benchmark.
 
 ## 8. Nondeterminism you did not add
@@ -70,5 +75,5 @@ Some differences between runs come from the stack, not from your change: cuDNN a
 ## 9. Claims that look like facts
 
 - **A green suite is a claim.** Tests written by the developer inherit the developer's input shapes. Run one real sample through the real path, from the real artefact, before calling a feature done, and keep that case in the suite.
-- **"Blocked" is a claim.** Name the single missing thing, then do everything that remains possible without it: static checks, a fake credential to reach the boundary, the planning half of a user-run step.
+- **"Blocked" is a claim.** Name the single missing thing, then do everything that remains possible without it: static checks, a fake credential to reach the boundary, the planning half of a user-run step. When whole runs are blocked (by the host, say), keep going with microbenchmarks at real shapes and accuracy gates, and queue the end-to-end runs.
 - **"One clean run" proves nothing for intermittent problems.** A memory-pressure fix looked good on one load in four by luck. Repeat until the failure rate is clear.

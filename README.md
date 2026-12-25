@@ -4,7 +4,7 @@ An agent skill (and a human-readable playbook) for porting ML inference to GPUs 
 
 It comes from two real ports to a pair of 100 W Tesla T10s (Turing):
 
-- **Text-to-video** (LTX-2.5 in ComfyUI): 220 s → 84 s per 5 s clip. The same clip took 255 s on four P100s.
+- **Text-to-video** (LTX-2.5 in ComfyUI): 220 s → 76 s per 5 s clip, in two passes. The same clip took 255 s on four P100s.
 - **LLM serving** (an SGLang fork serving GGUF): 6.5 → 40 tok/s on a MoE that doesn't fit on the cards, plus 30-50% faster long-prompt reads.
 
 Neither came from one trick. Each was a ladder of 10-15 measured levers, plus as many ideas that were tried and dropped. The skill is the loop that produced them, with the ladders written out as worked examples.
@@ -28,7 +28,8 @@ templates/
   lever-ledger.md                         one row per idea, with a filled example
   results-entry.md                        how to write up a lever so others can reuse the number
 scripts/
-  ab_timer.py                             interleaved A/B timing of PyTorch callables with SM-clock sampling
+  ab_timer.py                             interleaved A/B timing of PyTorch callables with SM-clock sampling, one card or several
+  kernel_profile.py                       profile only steady-state calls of one function; GPU time by kernel family per card
   stage_timer.py                          GPU-synchronized stage timing and a text timeline; can wrap framework functions
   gpu_monitor.sh, monitor_summary.py      log clocks/power/temperature/throttle reasons; busy-time clock per GPU
 ```
@@ -44,7 +45,11 @@ scripts/
 The scripts need Python 3.9+ and PyTorch with CUDA. `ab_timer.py` reads the clock through NVML (`pip install nvidia-ml-py`) or falls back to `nvidia-smi`.
 
 ```bash
-python scripts/ab_timer.py --demo
+python scripts/ab_timer.py --demo            # add --cards 2 to time work spread over two cards
+```
+
+```bash
+python scripts/kernel_profile.py --demo      # steady-state profile, GPU time by kernel family
 ```
 
 ```bash

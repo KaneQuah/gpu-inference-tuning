@@ -77,6 +77,11 @@ The most common reason an old card is "slow": the fast path exists but is never 
 - **Tensor parallel needs a real link.** Over an x1 link it moves as much as it saves. Over a shared x4 uplink, 2 cards beat 3 and 4 unless sums go peer-to-peer.
 - **All-reduce time is often skew, not transfer:** 4.6 µs standalone against ~15.8 µs inside a server, because one card waits for the other. Measure the skew before tuning the protocol.
 - **Overlapping communication with compute rarely pays on these cards.** NCCL's kernels take SMs and memory bandwidth from the GEMMs (about a quarter of the time hidden at best). Copy engines avoid that, but on a card at its power cap the overlap still saves no energy, so the clock drops instead (§4). Make the transfer cheaper or fewer, and bound the gain before building anything: skip the collective (wrong output, real timing) and time the block without it. Skipping the large all-reduces took a block from 150 to 128 ms, which cut 5-7 s per-clip estimates to a few seconds.
+- **Peer copies: issue them on the source card's stream, both directions at once, and check GB/s each way against the link.** Issued on the destination's stream, the two directions of a swap ran one after the other (6.6 GB/s). On each source card's stream they ran together at 12.9 GB/s each way and beat NCCL (110 MiB in 8.9 against 10.8 ms). Related traps:
+  - torch's cross-device `copy_` syncs with both cards' current streams;
+  - a raw `cudaMemcpyPeerAsync` on stream 0 lands on whichever card is current;
+  - on legacy default streams the two directions serialize.
+- **NCCL tuning rarely helps on two cards.** Channels, threads, protocol and buffer size gave nothing; `NCCL_P2P_USE_CUDA_MEMCPY=1` hung.
 - **Big-BAR cards and many GPUs can exhaust the BIOS's address space** and hang at POST. Fewer cards, or a BIOS with larger MMIO above 4G, is the fix.
 
 ## 6. Host RAM, page cache and disks
@@ -88,6 +93,11 @@ Inference pipelines on small-VRAM cards move a lot through host RAM: model weigh
 - **Pinned (page-locked) RAM** makes host-to-card copies fast and asynchronous. It is also unmovable memory the kernel cannot reclaim. Pin what you reuse (weights reloaded every run, experts read every token), not everything.
 - **Don't copy what you already have.** Keep the RAM tensors a model was loaded from and point the weights back at them on unload, rather than copying 24 GB back from the cards.
 - **Re-reading the same file twice** (a draft model re-reading the target's weights, GGUF headers parsed per rank) is common. It shows up as load-time memory pressure.
+- **Know a cold load's peak RAM.** A mapped checkpoint plus a page-locked copy of it is about twice the model: 52.7 GB for a 24.4 GiB text encoder. Three traps made it worse:
+  - a small view into the mapping (a tokenizer's 0.1 GiB) kept the whole 26 GB file resident;
+  - long-term page-locking migrates pages first, and the migration needed free memory that freshly read page cache did not give up in time (OOM inside `pin_user_pages`). Drop the file from page cache (`posix_fadvise(POSIX_FADV_DONTNEED)`) before pinning;
+  - with the page cache full, a cold load still OOMed the host: ~35 GB of cache sat on the kernel's active list and reclaim did not free it in time. Copying the model in pieces and dropping each piece's file pages did not help. Reclaiming the job's cgroup cache (`memory.reclaim`) before the load did.
+- **The page cache does not keep big files between runs on a busy host.** Reading a 22 GB file through it took 7 s against 3.8 s with O_DIRECT, because it was evicted between clips.
 - **Keep a RAM guard** that stops a job before the host starts swapping, and log why it stopped. A guard that kills the server while the job still exits 0 hides failures.
 
 ## 7. Profiling on locked-down or old setups
@@ -95,6 +105,8 @@ Inference pipelines on small-VRAM cards move a lot through host RAM: model weigh
 - **Nsight Compute** (`ncu`) needs admin rights on many systems (`RmProfilingAdminOnly=1`). Without it, find bottlenecks by ablation (see `kernels.md`).
 - **Nsight Systems:** new versions dropped Pascal; an older version still works there.
 - **The PyTorch profiler** (kernel names and durations) works without admin rights on every generation here. It is the quickest way to see which kernels actually run and how the time splits between linears, attention and elementwise ops.
+- **Profile steady-state calls only.** Wrap the call you care about, start the profiler after the warm-up (calls 2-4, say), and divide by the number of calls. Profiling a whole script charged one-off setup to a block as a 10.7 ms copy that did not exist. `scripts/kernel_profile.py` does this and groups kernel time by family per card.
+- **Labels lag code.** A project's labelled benchmark had a 91 ms "rest" row that silently included GEMMs and attention from newer code paths. When a category grows after a change, confirm it from kernel names.
 - **Timing hooks** around a framework's own functions (load, unload, conditioning, decode) cover what profilers miss: Python, I/O, allocator and host-side waits.
 
 ## 8. Inventory checklist
@@ -104,8 +116,8 @@ Fill this in before ranking levers:
 ```
 cards:          model, sm, count, VRAM each, power cap, cooling
 features:       fp16 rate, tensor-core types (fp16 / int8 / int4 / bf16 / fp8), cp.async, shared mem per SM
-measured peaks: fp16 GEMM TFLOPS, int8 GEMM TOPS, memory GB/s (at the cap, sustained)
-links:          PCIe gen x width per card (under load), switch, P2P yes/no, all-reduce latency
-host:           RAM, free RAM during a run, disk read GB/s (parallel), cgroup limits
+measured peaks: fp16 GEMM TFLOPS, int8 GEMM TOPS, memory GB/s (at the cap, sustained, and per MHz)
+links:          PCIe gen x width per card (under load), switch, P2P yes/no, all-reduce latency and GB/s
+host:           RAM, free RAM during a run, disk read GB/s (parallel), cgroup limits, other services' disk and memory use
 software:       driver, CUDA toolkit used for builds, framework versions, which kernels are sm-gated
 ```

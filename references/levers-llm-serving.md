@@ -62,6 +62,7 @@ Work out what the hardware allows before tuning, and report progress as a share 
 | bigger prompt chunks where memory allows | 1043 → 1145 tok/s (1024 → 4096) | size the chunk to the memory left; 8192 helped one model and not another |
 | attention kernels with no artificial key limit | 26.0 → 18.6 ms a layer at 131k (fp16), 20.0 → 9.0 (q8_0 K/V) | an old limit came from benchmarking on random keys |
 | top-k key selection in two kernels instead of torch gemm + topk + sort | 96 → 14 ms a layer at 131k | deterministic top-k |
+| llama.cpp: larger micro-batch for prompts (`-ub 4096`) | reading 499 → 621 tok/s; writing ~4% slower | it takes VRAM from the expert cache |
 | fuse elementwise epilogues around cuBLAS GEMMs you can't beat | +1.8% on 8k prefill | one pass replaced three torch kernels and two big intermediates |
 
 ## 5. MoE experts and placement
@@ -73,6 +74,7 @@ When the model does not fit in VRAM:
 | experts of the first N layers in pinned host RAM, LRU cache of recently used experts in VRAM | 6.5 → 27 tok/s (with the Turing fixes); 17-18 without the cache | routing was near uniform: a fixed "hot" set was useless, an LRU of 40 of 512 experts a layer caught ~60% |
 | copy a spilled layer into a VRAM slot for prompts, read it in place for decode | 8k prompt 215 → 641 tok/s | one slot is enough |
 | place by page from a routing profile | +14% decode | profile on prompts unlike the test prompts |
+| llama.cpp: all experts in pinned RAM (`-lm none`) plus a VRAM expert cache (`--moe-cache-mib`) | writing 24 → 33.4 tok/s on a hybrid MoE over 2 cards; pinned RAM alone raised reading 393 → 499 tok/s | the cache needs ~1 GB free per card; pinning ~48 GB left little RAM for anything else on a 64 GB host |
 | expert parallelism vs tensor-split experts | depends | EP imbalance cost ~10-14% of expert time |
 | early or next-layer expert prefetch into L2 | -2% | don't start |
 
@@ -84,13 +86,14 @@ When the model does not fit in VRAM:
 | choose placement automatically | VRAM when it holds the context, else RAM + hot cache | size the hot cache from free VRAM, with a spare |
 | pack the selected context per layer for prefill instead of paged reads from RAM | 4-7× | paged prefill makes every query fetch over PCIe |
 | KV precision | q8_0 or better | fp8_e5m2 KV measured +0.06-0.14% perplexity and 96.6-98.0% top-1 agreement; set your own floor and keep it |
+| KV in RAM, or a hot KV cache, for models with few attention layers | not worth it below several hundred thousand tokens | attention in 8 of 40 layers: 8 KB per token. llama.cpp's KV offload freed 0.25 GB per card and was slower |
 | where KV lives barely moves prefill | ~1000 tok/s at 8k in all placements | prefill is compute- and all-reduce-bound |
 
 ## 7. Speculative decoding
 
 | lever | what it gave | notes |
 |---|---|---|
-| MTP head, 1 draft token | +20-35% at 1-2 chats | acceptance ~75-80% at position 1, ~35% beyond; longer chains lost even at high acceptance |
+| MTP head, 1 draft token | +20-35% at 1-2 chats | acceptance ~75-80% at position 1, ~35% beyond; longer chains lost even at high acceptance. In llama.cpp on a hybrid MoE: 1 / 2 / 3 draft tokens gave 36.2 / 34.3 / 31.6 tok/s at 66 / 50 / 38% acceptance |
 | n-gram / prompt-lookup drafts on top of MTP, width chosen per step | edits 95 → 167-170 tok/s; 33 → 54 on the big MoE | long drafts only when the reply is repeating earlier text |
 | cut-vocabulary draft head (first 80-130k rows) | +2-7% | check acceptance across languages; too small a cut drops tokens |
 | drafting with many chats | loses | turning it off above N chats did not pay either: the gated steps were slower than no MTP |
@@ -116,6 +119,7 @@ Benchmark text flatters drafting: greedy long stories accepted 95-100%. Use real
 | interleave K decode steps between prompt chunks | without it a long document froze all chats (0.1 tok/s, 79 s gap); K = 32: 31 tok/s, 1.8 s gap |
 | chunk size | sets the longest chat gap (0.9 / 1.7 / 3.2 s at 1024 / 2048 / 4096) |
 | mixed prefill + decode batches | removed the freeze but not the crawl; left off |
+| several long prompts at once (llama.cpp) | total reading 6-17% slower than one at a time; the last of four started after 110-119 s |
 | prefix (radix) cache | check that it hits: the server's cached-token count should be > 0 on a repeated prefix. Hybrid models may checkpoint state only at request ends, so the first repeat of a long document with a new question read it all again (1M tokens: 1,209 s to first token) |
 
 ## 10. VRAM budget
@@ -145,5 +149,6 @@ On 15-16 GB cards, VRAM is the constraint behind half the settings.
 - **Decode vs re-read:** generate greedy text, re-read it as a prompt, and count positions where the prompt pass prefers another token. One disagreement at a near-tie in 2,000 tokens was normal here.
 - **Edit tasks with a known answer** catch drafting and KV bugs that perplexity can't.
 - **Check the text in every speed benchmark.** A drafting bug produced "!!!!" with perfect acceptance.
+- **Restart the server between benchmark lines when drafting from n-grams.** llama.cpp's n-gram lookup keeps what it learned across requests, so a later line drafts from earlier answers.
 - **Small prompt sets give false regressions.** 12 prompts showed a repeatable 2% loss that was batch grouping changed by rounding; 64 prompts showed none.
 - **KV route consistency:** with KV in RAM a prompt's first chunk may read fp16 K/V and later ones q8_0. A "before" switch must reproduce the old route for both.

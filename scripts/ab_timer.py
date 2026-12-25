@@ -12,12 +12,15 @@ Library use:
     res = ab_time({"stock": lambda: f_stock(x), "fused": lambda: f_fused(x)}, reps=7)
     print_table(res)
 
+For work spread over several cards (tensor parallel, one tile per card), pass devices=[0, 1]: every
+timing then synchronizes all of them, and the clock column shows each card's clock (card0/card1).
+
 Each callable may return a tensor (or a tuple/list whose first element is one); with check=True the
 max |difference| and the relative (Frobenius) error against the first variant's output are
 reported, so a speedup that broke the result shows up beside its timing. Put the reference path
 (stock, or fp32) first.
 
-Demo: python ab_timer.py --demo   (fp32 vs fp16 matmul on the current card)
+Demo: python ab_timer.py --demo [--cards 2]   (fp32 vs fp16 matmul on one card, or on each card at once)
 
 Needs PyTorch with CUDA. The clock comes from NVML (pip install nvidia-ml-py) when available,
 otherwise from polling nvidia-smi; without either, the clock column is left empty.
@@ -25,6 +28,7 @@ otherwise from polling nvidia-smi; without either, the clock column is left empt
 from __future__ import annotations
 
 import argparse
+import contextlib
 import statistics
 import subprocess
 import threading
@@ -117,9 +121,18 @@ def _first_tensor(out):
     return out if torch.is_tensor(out) else None
 
 
+def _sync(devs: list[int]) -> None:
+    for d in devs:
+        torch.cuda.synchronize(d)
+
+
 def ab_time(variants: dict, reps: int = 7, warmup: int = 1, check: bool = True,
-            device: int | None = None, pause_s: float = 0.0) -> dict:
-    """Time each callable `reps` times, interleaved, rotating the order every round."""
+            device: int | None = None, pause_s: float = 0.0, devices: list[int] | None = None) -> dict:
+    """Time each callable `reps` times, interleaved, rotating the order every round.
+
+    devices: every card the callables use; each timing synchronizes all of them and samples each
+    one's clock. Default: `device`, or the current card."""
+    devs = list(devices) if devices else [torch.cuda.current_device() if device is None else device]
     names = list(variants)
     ref = None
     diffs = {}
@@ -127,7 +140,7 @@ def ab_time(variants: dict, reps: int = 7, warmup: int = 1, check: bool = True,
         out = None
         for _ in range(warmup):
             out = variants[name]()
-        torch.cuda.synchronize()
+        _sync(devs)
         t = _first_tensor(out)
         if check and t is not None:
             if ref is None:
@@ -137,24 +150,27 @@ def ab_time(variants: dict, reps: int = 7, warmup: int = 1, check: bool = True,
                 diffs[name] = (d.abs().max().item(), (d.norm() / ref.norm().clamp_min(1e-30)).item())
         del out
     times = {n: [] for n in names}
-    clocks = {n: [] for n in names}
-    with ClockSampler(device) as cs:
+    clocks = {n: [[] for _ in devs] for n in names}  # per variant, per card
+    with contextlib.ExitStack() as stack:
+        samplers = [stack.enter_context(ClockSampler(d)) for d in devs]
         for r in range(reps):
             order = names[r % len(names):] + names[:r % len(names)]
             for name in order:
-                torch.cuda.synchronize()
+                _sync(devs)
                 t0 = time.perf_counter()
                 variants[name]()
-                torch.cuda.synchronize()
+                _sync(devs)
                 t1 = time.perf_counter()
                 times[name].append(t1 - t0)
-                c = cs.mean_clock(t0, t1)
-                if c is not None:
-                    clocks[name].append(c)
+                for i, cs in enumerate(samplers):
+                    c = cs.mean_clock(t0, t1)
+                    if c is not None:
+                        clocks[name][i].append(c)
                 if pause_s:
                     time.sleep(pause_s)
-        monitor = cs.summary()
-    return {"names": names, "times": times, "clocks": clocks, "diffs": diffs, "monitor": monitor}
+        monitor = "\n".join(f"cuda:{d}: {cs.summary()}" for d, cs in zip(devs, samplers))
+    return {"names": names, "times": times, "clocks": clocks, "diffs": diffs, "monitor": monitor,
+            "devices": devs}
 
 
 def print_table(res: dict, unit: str = "ms") -> None:
@@ -162,25 +178,29 @@ def print_table(res: dict, unit: str = "ms") -> None:
     names, times = res["names"], res["times"]
     base = statistics.median(times[names[0]])
     w = max(len(n) for n in names)
-    print(f"{'variant':<{w}}  {'median':>10}  {'min':>10}  {'speed':>7}  {'clock':>9}  vs first: max|diff|, rel")
+    cw = 9 if len(res.get("devices", [0])) == 1 else 15
+    print(f"{'variant':<{w}}  {'median':>10}  {'min':>10}  {'speed':>7}  {'clock':>{cw}}  vs first: max|diff|, rel")
     for n in names:
         med, mn = statistics.median(times[n]), min(times[n])
-        clk = f"{statistics.fmean(res['clocks'][n]):.0f} MHz" if res["clocks"][n] else "-"
+        per_card = [f"{statistics.fmean(c):.0f}" for c in res["clocks"][n] if c]
+        clk = "/".join(per_card) + " MHz" if per_card else "-"
         d = res["diffs"].get(n)
         d = "" if n == names[0] else ("-" if d is None else f"{d[0]:.2e}, {d[1]:.2e}")
         print(f"{n:<{w}}  {med * scale:>8.3f}{unit:>2}  {mn * scale:>8.3f}{unit:>2}  "
-              f"{base / med:>6.3f}x  {clk:>9}  {d}")
+              f"{base / med:>6.3f}x  {clk:>{cw}}  {d}")
     print(res["monitor"])
 
 
-def _demo(n: int, reps: int) -> None:
+def _demo(n: int, reps: int, cards: int = 1) -> None:
+    """fp32 against fp16 matmul; with cards > 1, the same matmul on every card at once."""
     torch.manual_seed(0)
-    a32 = torch.randn(n, n, device="cuda")
-    b32 = torch.randn(n, n, device="cuda")
-    a16, b16 = a32.half(), b32.half()
-    res = ab_time({"fp32 matmul": lambda: a32 @ b32,
-                   "fp16 matmul": lambda: a16 @ b16}, reps=reps)
-    print(f"{torch.cuda.get_device_name()}, {n}x{n}x{n}")
+    devs = list(range(cards))
+    a32 = [torch.randn(n, n, device=f"cuda:{d}") for d in devs]
+    b32 = [torch.randn(n, n, device=f"cuda:{d}") for d in devs]
+    a16, b16 = [a.half() for a in a32], [b.half() for b in b32]
+    res = ab_time({"fp32 matmul": lambda: [a @ b for a, b in zip(a32, b32)][0],
+                   "fp16 matmul": lambda: [a @ b for a, b in zip(a16, b16)][0]}, reps=reps, devices=devs)
+    print(f"{torch.cuda.get_device_name()} x{cards}, {n}x{n}x{n} per card")
     print_table(res)
 
 
@@ -189,8 +209,9 @@ if __name__ == "__main__":
     ap.add_argument("--demo", action="store_true", help="time fp32 against fp16 matmul")
     ap.add_argument("-n", type=int, default=4096)
     ap.add_argument("--reps", type=int, default=9)
+    ap.add_argument("--cards", type=int, default=1, help="run the demo on this many cards at once")
     args = ap.parse_args()
     if args.demo:
-        _demo(args.n, args.reps)
+        _demo(args.n, args.reps, args.cards)
     else:
         ap.print_help()

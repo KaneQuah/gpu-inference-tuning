@@ -1,6 +1,8 @@
-# Case study: LTX-2.5 text-to-video on 2× Tesla T10, 220 s → 84 s
+# Case study: LTX-2.5 text-to-video on 2× Tesla T10, 220 s → 76 s
 
 A 5 s, 704×1280, 121-frame clip with audio, generated in ComfyUI with a 22B audio-video DiT (distilled, Q8_0 GGUF), two sampling stages (8 + 3 steps), a Gemma-based text encoder and a neighborhood-attention video VAE. The same graph had already been tuned for four Pascal P100s (255 s per clip). The new host had two Tesla T10s: Turing, sm_75, 15 GiB each, capped at 100 W, passively cooled, behind one PCIe switch, with 64 GB of host RAM.
+
+The first pass took the clip to 83.7 s. A second pass, by a fresh session that had only this skill and the project's notes, took it to 75.3-76.7 s cold and 63-64 s warm, and showed why the remaining large ideas could not pay (section 6).
 
 ## Contents
 
@@ -9,6 +11,7 @@ A 5 s, 704×1280, 121-frame clip with audio, generated in ComfyUI with a 22B aud
 3. The steps in detail, in order
 4. What was tried and dropped
 5. What generalizes
+6. The second pass, with this skill
 
 ## 1. How the work was planned
 
@@ -43,7 +46,7 @@ Whole clip, cold server, same seeds, same prompt:
 | fused VAE decoder blocks | 86.6 | norms, RoPE, SiLU fused; q/k/v in one buffer |
 | int8 VAE decoder GEMMs | 83.7 | quantization fused into the producing kernels |
 
-A second clip in the same server (warm) went 85 → 73 s over the last four steps. The tensor-core attention kernel then got a grouped launch order (1.07-1.10× on its main call).
+A second clip in the same server (warm) went 85 → 73 s over the last four steps. The tensor-core attention kernel then got a grouped launch order (1.07-1.10× on its main call). The second pass (section 6) took the clip to 75.3-76.7 s cold and 63.2-64.1 s warm.
 
 ## 3. The steps in detail
 
@@ -144,3 +147,73 @@ These were found by putting a synchronized timing hook on ComfyUI's load, unload
 - **Match the stock rounding order where you claim stock accuracy.**
 - **Exact levers (caching, I/O, scheduling, launch order) are cheap to verify. Take them.**
 - **Compare against the old hardware at the same settings,** so the port's value is a number, not an impression.
+
+## 6. The second pass, with this skill (83.7 → ~76 s cold)
+
+A fresh session that had not seen the first pass followed this skill's loop on the same clip: prior work, inventory, baseline, a stage table with ceilings, the ledger, one lever at a time. Its feedback shaped several sections of this skill.
+
+### Baseline and ceilings
+
+- **The baseline reproduced the record:** 84.6 s cold and 70.3 s warm against 83.7 and 73.1, at the same busy clock (1155 against 1108-1157 MHz). With other host load gone and the text encoder's file dropped from page cache before each cold clip: 80.0 s cold, 67.4 s warm.
+- **The first baseline was 13% slow** (94.7 s), because a driver build was running on the host: the decode's CPU tail went from 0.3 to 8 s and the mp4 encode doubled. Later, another service reading ~1 GB/s from the same NVMe cut model reads to a quarter.
+- **Peaks measured on these cards at the 100 W cap:**
+  - fp16 GEMM 32.5 TFLOPS at ~640 MHz (50.5 GFLOPS/MHz);
+  - int8 GEMM 63 TOPS at ~716 MHz (87.4 GOPS/MHz);
+  - DRAM 293 GB/s;
+  - pinned host-to-card 13 GB/s for one card, 25 GB/s for both;
+  - NCCL all-reduce 10.7 GB/s;
+  - NVMe 4.1-4.6 GiB/s with parallel O_DIRECT reads.
+- **The sustained peak was a floor, not a ceiling.** Inside a block the int8 GEMMs reached ~100 TOPS at 1270-1490 MHz, because GEMMs mixed with memory-bound kernels hold a higher clock than a GEMM loop. The stage table used the per-MHz figure times each stage's busy clock.
+- **A stage-2 block, one card, 161 ms of kernels:** NCCL all-reduces 49, int8 GEMMs and the one fp16 linear 38, attention 30, fused kernels 26, leftover ATen ops 17.
+
+### What landed
+
+| lever | measured | accuracy |
+|---|---|---|
+| fused norm + RoPE for the audio ↔ video cross attentions, the last attention path still on torch ops | block 153 → 147 ms (stage 2), 42.5 → 40 ms (stage 1); ~0.6 s of steps per clip | error against fp32 1.13e-2, the same as stock |
+| keep torch's GPU cache through the framework's 31 cache flushes per two-clip run | warm clip 66.0-68.7 → 65.0-66.3 s | exact |
+| convert the frames to packed uint8 once and give libx264 frame threads | save 1.96 → 1.0 s | same bytes into the encoder |
+| load the VAE in a thread during stage 1 | cold clip 77.9 → 75.8 s | frame hashes match |
+| three one-kernel rewrites of leftover work: shard requantization, a small fp32 dequantization, a transposed weight read | shard build 4.7 → 3.8 s; stage-1 steps 2.1 → 2.0 s | bit-identical |
+| cold-load memory fix (below) | peak RAM after the text-encoder node 52.7 → 27.7 GB | exact |
+
+Result: **75.3-76.7 s cold, 63.2-64.1 s warm**, against 80.8-83.8 and 68.1-69.2 s at the start of the pass on the same quiet host. Stage 1 went 28.0 → 23.6 s cold, stage 2 25.1 → 24.2 s, and the video decode 11.5 → 11.1 s: the two stages at the power cap barely moved.
+
+### The cold-load crash
+
+Cold clips killed the host (a global OOM) whenever the text encoder's 26 GB file was already in page cache. Two causes:
+
+- **A small view kept a big file alive.** The tokenizer kept its 0.1 GiB of model data as a view of the checkpoint's memory mapping, which kept the whole file mapped and resident beside the encoder's 24.4 GiB of weights. Copying the tokenizer's tensors fixed that.
+- **Pinning needs free memory first.** One clip in four still died. Page-locking the 24.4 GiB copy is a long-term pin, and the kernel migrates pages before pinning them. The migration needed free memory that the freshly read page cache did not give up in time (the OOM trace runs through `pin_user_pages`). Dropping the file's page cache before pinning fixed it.
+
+One risk stays open: with the host's page cache full, a cold clip still dies host-wide. The first theory was that the framework's loader, copying the encoder out of its mapping at ~10 GB/s, made the peak. A loader that copied in pieces and dropped each piece's file pages changed nothing, so that theory was wrong. About 35 GB of cache sat on the kernel's active list, and reclaim did not free it in time. Reclaiming the job's cgroup cache (`memory.reclaim`) before each cold clip works; a fix inside the node is still open.
+
+### Why the large levers lost
+
+The NCCL all-reduces were the largest item in the block, so three levers aimed at them were estimated at 5-7 s each. None came through:
+
+- **The stages were power-bound.** Both cards sat at 95-102 W and 97-99% busy through both denoise stages. A copy-engine all-reduce, which uses no SMs, was built anyway. It was bit-identical, and the block went 150 → 145.5 ms and 41 → 37 ms in the benchmark. In the clip, steps went 2.102 → 2.096 s and 8.03 → 7.97 s. The overlap saved no energy, so the clock dropped and took the time back.
+- **The bound came too late.** Skipping the large all-reduces (wrong output, real timing) took a block from 150 to 128 ms and from 40 to 31 ms. That capped sequence parallelism at ~1 s and int8 all-reduces at ~0.5 s, so neither was built. Measured first, it would also have saved the copy-engine build.
+- **NCCL tuning** (channels, threads, protocol, buffer size) gave nothing, and `NCCL_P2P_USE_CUDA_MEMCPY=1` hung. Finer overlap chunks lost with NCCL, whose kernels slow the compute they overlap about as much as they hide.
+- **Kernel work at the cap was not pursued.** The int8 attention kernel ran at ~1.7× its ceiling and the VAE attention could use double buffering, but in a power-bound stage the same MMA work at the same energy gains little.
+
+Also lost or dropped:
+
+- **Starting the shard read early:** 78.6 → 82.9 s cold. Host-side slicing, not the read, bounded the build, and reading ahead competed with the framework's own model loads.
+- **Pipelining the shard build** (copy block i+1 while block i requantizes): 0.3 s.
+- **Reading the GGUF through the page cache:** 3.8 → 7 s, because the 22 GB file did not stay cached between clips.
+- **Keeping the built int8 shards in RAM between clips:** ~3 s per warm clip and exact, but 17.6 GiB more RAM beside the encoder's copy pushed the clip into OOM at a 50 GB cap. Worth it on a host with that much RAM free.
+- **SmoothQuant for the one fp16 linear:** its estimated error (0.022) was several times the fp16 path's own (3.3e-3), so it failed the accuracy rule before any build.
+
+### Measurement traps
+
+- **A microbenchmark's own bug decided a lever.** Peer copies issued on the destination card's stream ran the two directions one after the other (6.6 GB/s) instead of together (12.9 GB/s each way). For a while the ledger said copy engines lost to NCCL.
+- **Profiling a whole script** charged one-off setup to the block as a 10.7 ms copy that did not exist. Profiling calls 2-4 of the block alone fixed it.
+- **A project's own labelled benchmark lagged its code.** A 91 ms "rest" row silently included the fused FFN GEMMs and the int8 attention. Kernel names told the truth.
+
+### What it adds
+
+- **Check whether a stage is power-bound before ranking its levers.** If it is, rank by work removed. Hiding work pays only outside the cap: loads, host waits, encoding.
+- **Bound a lever by removing its cost before building it.**
+- **Page-cache state and other host load are part of every whole-run measurement,** cold runs above all.
+- **A plateau can be shown, not just claimed.** By the end every row in the ledger was measured or ruled out, and the largest remaining lever (~3 s) is blocked by host RAM, not by code.

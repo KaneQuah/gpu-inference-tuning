@@ -56,6 +56,7 @@ After int8 linears and attention, the "other" row was the largest: ~95 ms of a 2
 |---|---|---|
 | adaLN (rms_norm, × (1 + scale), + shift) + int8 quantization | 6.97 ms | 1.82 ms |
 | FFN bias + gelu + int8 quantization (bias in the GEMM epilogue) | 9.03 ms | 1.09 ms |
+| audio ↔ video cross attentions: q/k norm + RoPE into SDPA's layout (whole sub-layer, second pass) | 51.2 / 37.8 ms | 47.2 / 34.0 ms |
 | all-reduced fp16 partial → fp32, + bias, × gate, + residual | 4.97 ms | 1.92 ms |
 | q/k RMSNorm + RoPE, written in the attention layout | 15.75 ms | 2.43 ms |
 | attention output × per-head gate + int8 quantization | 1.51 ms | 0.28 ms |
@@ -72,6 +73,8 @@ Block 215 → 153 ms, clip 132.7 → 115.8 s, error unchanged. See `kernels.md` 
 | tile split for the VAE (tiles dealt to cards) | decoders that tile anyway | 8 tiles, 4 per card; balance depends on the cards' temperatures |
 | overlap all-reduce with compute | rarely | NCCL hid ~0.1 of 0.44 s per block at best (its kernels steal SMs and bandwidth); copy engines gave 3-10% per block in a benchmark but 0.3-0.75% per step in the clip, because the stage was power-bound |
 | tensor parallel over an x1 link | never | as much transfer as compute saved |
+| sequence parallelism or int8 all-reduces to cut collective bytes | only if the bound says so | skipping the large all-reduces (wrong output, real timing) took a block 150 → 128 ms, capping these at ~1 s and ~0.5 s per clip; neither was built |
+| NCCL settings (channels, threads, protocol, buffer size) | not on 2 cards | no gain; `NCCL_P2P_USE_CUDA_MEMCPY=1` hung |
 
 Check identities: a two-card result should match one card bit-for-bit where the math allows, or within a stated tolerance where the all-reduce order differs.
 
@@ -98,6 +101,12 @@ Video VAEs with attention (neighbourhood attention, 3-D convs) can take as long 
 | pinned RAM copies of models reloaded every run | 3.4 → 1.1 s per reload | page-lock once per load of the model, not per copy |
 | keep the RAM copy when offloading to RAM | ~7 s per clip | no copy back |
 | move small non-block weights to a card | no change | compute-bound work; don't bother |
+| load the next model in a thread while the previous stage runs | VAE load 1.9 s hidden; cold clip 77.9 → 75.8 s | start it once other loads are done: started at the sampler's start it slowed the shard build by 0.6 s |
+| one kernel for the shard build's requantization (Q8_0 → int8) | build 4.7 → 3.8 s, bit-identical | then the disk read bounds the build |
+| start reading the next model's weights early | lost: cold clip 78.6 → 82.9 s | the read was not what bounded the build, and it competed with other loads |
+| keep built (quantized) weights in RAM between runs | ~3 s per warm clip, exact | needs RAM beside everything else kept resident; 17.6 GiB more OOM'd here |
+| read weights through the page cache so warm runs read RAM | lost: 3.8 → 7 s | pays only if the file stays cached; 22 GB did not between clips |
+| drop a checkpoint's page cache before page-locking a copy of it | cold loads stopped OOMing | long-term pins migrate pages first; see `hardware.md` §6 |
 
 ## 8. Pipeline-level waste
 
@@ -106,12 +115,13 @@ Found by timing the framework's own load, unload and conditioning functions:
 - Conditioning recomputed per stage (multi-stage samplers). Cache it.
 - Prompts padded to a fixed length for no reason. Trim them.
 - Models evicted and reloaded between every run. Pin the reload, or keep them.
-- CUDA caching allocator flushes (`empty_cache`) at stage boundaries: 0.7 s here.
+- CUDA caching-allocator flushes (`empty_cache`) at every model load and unload. Time every call: here 8 calls cost 2.2-2.5 s per clip. Keeping torch's cache through the framework's soft flushes (31 per two-clip run) saved ~1-2 s per warm clip (`free_memory` 2.5 → 1.0 s, model loads 4.1 → 2.9 s). Make it an option, since memory other code allocates outside torch sees less free.
+- A small view into a memory-mapped checkpoint (a tokenizer's 0.1 GiB) keeps the whole file mapped and resident. Copy what you keep.
 - Model loads repeated on warm servers: 2.3 s cold, 1.1 s warm for the sampler's model.
 
 ## 9. Output
 
-- Video encoding (H.264 at CRF 18) took ~2 s per 5 s clip. Encode in a background thread if it is on the critical path.
+- Video encoding (H.264 at CRF 18) took ~2 s per 5 s clip, and ~1.3 s of that was converting channel-planar float frames one at a time. Converting all frames once to packed uint8 (same truncation, so the encoder gets the same bytes) and opening libx264 with frame threads: 1.96 → 1.0 s. Frame threads alone: 1.94 → 1.88 s.
 - The encoder sets a quality floor: 77 dB float differences became 44.5 dB between mp4s. Don't chase decoder accuracy past what the encoder keeps.
 - Audio from nondeterministic cuDNN vocoders differs between identical runs (~32 dB after AAC). Make it deterministic for tests only.
 

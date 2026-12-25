@@ -27,6 +27,7 @@ Check your card's real numbers instead of datasheets. Peak TFLOPS assume boost c
 - cuBLAS fp16 reached ~30 TFLOPS.
 - `torch._int_mm` int8 reached 68-70 TOPS.
 - Sustained, fp16 ran at 585 MHz and 100 W, int8 at 735 MHz and 75 W.
+- Per MHz, which is the figure to keep: int8 ~87 GOPS/MHz, fp16 ~50 GFLOPS/MHz. A GEMM loop holds a lower clock than GEMMs mixed with memory-bound kernels, so inside a real block the int8 GEMMs reached ~100 TOPS against the loop's 63. For a stage's ceiling, multiply the per-MHz figure by that stage's busy clock.
 
 ## 2. What "use the hardware" means per generation
 
@@ -63,6 +64,7 @@ The most common reason an old card is "slow": the fast path exists but is never 
 - **Clock follows temperature and power.** Passively cooled datacenter cards in a desktop case passed 80 °C within five minutes even at 100 W. Warm cards ran 5-13% slower. Benchmarks need cool-down pauses, and production speed should be quoted for sustained load.
 - **Memory traffic costs clock under a cap.** Kernels with less DRAM traffic ran 200-300 MHz faster on the same card. Cutting bytes pays twice.
 - **int8 draws less power than fp16** for the same work, so it holds higher clocks.
+- **Find the stages that sit at the cap, and rank their levers by work removed.** A stage whose power stays at the cap with utilization near 100% throughout is power-bound: its time follows the energy it uses. Fewer bytes, fewer ops and fp16 → int8 all pay there. Overlap and concurrency save no energy, so the clock drops and takes the time back. A copy-engine all-reduce was bit-identical and 3-10% faster per block in a short benchmark, and 0.3-0.75% faster per step in the real clip, where the denoise stages sat at 100 W the whole time. Short benchmarks run in bursts too brief to reach steady power, so prove any overlap lever in the full run. `scripts/monitor_summary.py` lists the power-bound stretches of a run.
 - **Application clocks** gave nothing on cards that sit at their power cap anyway.
 - **Two "identical" cards differ.** One idled 9 °C warmer and ran 80-100 MHz slower while sampling, because of where it sat in the case. Plot both cards' temperature and clock over a run before blaming a split for imbalance.
 - **Keep the cap fixed while tuning.** Raising it changes every number, and without more airflow it buys heat, not speed.
@@ -74,7 +76,7 @@ The most common reason an old card is "slow": the fast path exists but is never 
 - **Latency vs bandwidth.** A chipset-attached slot doubled small-copy latency (10.3 vs 5.5 µs) at the same bandwidth. That hurts per-token all-reduces more than bulk copies.
 - **Tensor parallel needs a real link.** Over an x1 link it moves as much as it saves. Over a shared x4 uplink, 2 cards beat 3 and 4 unless sums go peer-to-peer.
 - **All-reduce time is often skew, not transfer:** 4.6 µs standalone against ~15.8 µs inside a server, because one card waits for the other. Measure the skew before tuning the protocol.
-- **Overlapping communication with compute rarely pays on these cards:** the comms kernels take SMs and memory bandwidth from the GEMMs (about a quarter of the time hidden at best). Make the transfer cheaper or fewer instead.
+- **Overlapping communication with compute rarely pays on these cards.** NCCL's kernels take SMs and memory bandwidth from the GEMMs (about a quarter of the time hidden at best). Copy engines avoid that, but on a card at its power cap the overlap still saves no energy, so the clock drops instead (§4). Make the transfer cheaper or fewer, and bound the gain before building anything: skip the collective (wrong output, real timing) and time the block without it. Skipping the large all-reduces took a block from 150 to 128 ms, which cut 5-7 s per-clip estimates to a few seconds.
 - **Big-BAR cards and many GPUs can exhaust the BIOS's address space** and hang at POST. Fewer cards, or a BIOS with larger MMIO above 4G, is the fix.
 
 ## 6. Host RAM, page cache and disks

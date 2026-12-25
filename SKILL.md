@@ -71,8 +71,9 @@ For each heavy stage, add a per-block microbenchmark at the real shapes, split b
 
 For every stage, write the options next to what is used now, with:
 
-- **The ceiling.** What would this stage cost if it ran at the card's peak? Use FLOPs over peak, bytes over bandwidth, or disk bytes over read speed. A stage far above its ceiling is a candidate; one near it needs a different algorithm, not tuning. For LLM serving, `references/levers-llm-serving.md` §1 has the arithmetic: decode bytes per token (experts, KV and drafting included) and prefill FLOPs.
-- **The expected gain** in seconds of the whole run, not percent of the stage.
+- **The ceiling.** What would this stage cost if it ran at the card's peak? Use FLOPs over peak, bytes over bandwidth, or disk bytes over read speed. A stage far above its ceiling is a candidate; one near it needs a different algorithm, not tuning. Under a power cap, use throughput per MHz times the stage's busy clock, since a GEMM loop's "sustained peak" can sit below what GEMMs reach inside a real block (`references/hardware.md` §1). For LLM serving, `references/levers-llm-serving.md` §1 has the arithmetic: decode bytes per token (experts, KV and drafting included) and prefill FLOPs.
+- **The expected gain** in seconds of the whole run, not percent of the stage. For a lever aimed at one cost, bound it first: remove that cost (wrong output, real timing) and time what is left. No lever on that cost can save more.
+- **Whether the stage is power-bound.** Power at the cap with utilization near 100% for the whole stage (`scripts/monitor_summary.py` lists these stretches). There, time follows energy: rank levers by work removed, not work hidden, and prove overlap or concurrency levers in the full run (`references/hardware.md` §4).
 - **The cost** of the change, and its risk to accuracy.
 - **Whether it changes the math.** A lever that leaves values bit-identical (caching, I/O, scheduling, launch order) can be checked exactly. A lever that changes rounding needs an accuracy gate.
 
@@ -120,7 +121,7 @@ Read `references/measurement.md` before the first benchmark. The short version:
 - **Use real inputs.** A random latent put an int8 VAE path at 50 dB; a real one at 64. Random attention keys set a 24k-key limit that real prompts, whose neighbouring rows share keys, never needed.
 - **Compare at the right layer.** A 77 dB frame difference becomes ~45 dB after H.264 encoding, and nondeterministic cuDNN audio decodes differ after AAC. Compare decoded frames, not mp4s. For LLMs, perplexity only tests the prompt path. Decode kernels need decode-vs-reread or edit-task checks.
 - **Check the output of speed benchmarks.** Garbage text gives perfect draft acceptance and record tok/s.
-- **Under a power cap, memory traffic costs clock.** Kernel variants with less DRAM traffic ran 200-300 MHz faster on the same card.
+- **Under a power cap, memory traffic costs clock, and hidden work is not saved work.** Kernel variants with less DRAM traffic ran 200-300 MHz faster on the same card. An overlap that won 3-10% in a short benchmark won under 1% in the full run, where the card sat at its cap.
 - **A green test suite and "it's blocked" are both claims.** Run one real sample through the real path before calling a feature done. Before calling a step blocked, push it as far as it goes without the missing piece.
 
 ## Lever catalogues

@@ -70,7 +70,7 @@ Block 215 → 153 ms, clip 132.7 → 115.8 s, error unchanged. See `kernels.md` 
 | hand-written split over generic sequence parallel | almost always for a fixed model | Raylight (USP + FSDP) 212 s vs a hand TP split 138 s per step |
 | layer split (each card a range of blocks) | small links, models that don't fit, text encoders | text encoder layer split; LTX layer split on P100 before TP |
 | tile split for the VAE (tiles dealt to cards) | decoders that tile anyway | 8 tiles, 4 per card; balance depends on the cards' temperatures |
-| overlap all-reduce with compute | rarely | hid ~0.1 of 0.44 s per block at best; comms kernels steal SMs and bandwidth |
+| overlap all-reduce with compute | rarely | NCCL hid ~0.1 of 0.44 s per block at best (its kernels steal SMs and bandwidth); copy engines gave 3-10% per block in a benchmark but 0.3-0.75% per step in the clip, because the stage was power-bound |
 | tensor parallel over an x1 link | never | as much transfer as compute saved |
 
 Check identities: a two-card result should match one card bit-for-bit where the math allows, or within a stated tolerance where the all-reduce order differs.

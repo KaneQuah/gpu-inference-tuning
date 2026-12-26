@@ -2,12 +2,14 @@
 
 An agent skill (and a human-readable playbook) for porting ML inference to GPUs nobody tuned it for, then making it faster in measured, accuracy-checked steps. It targets older and constrained NVIDIA cards (Pascal, Volta, Turing, power-capped datacenter cards in desktop cases, mixed multi-card hosts), where stock kernels are missing, fall back to slow paths, or ignore what the card is good at.
 
-It comes from two real ports to a pair of 100 W Tesla T10s (Turing):
+It comes from real ports. Two were to a pair of 100 W Tesla T10s (Turing):
 
 - **Text-to-video** (LTX-2.5 in ComfyUI): 220 s → 76 s per 5 s clip, in two passes. The same clip took 255 s on four P100s.
 - **LLM serving** (an SGLang fork serving GGUF): 6.5 → 40 tok/s on a MoE that doesn't fit on the cards, plus 30-50% faster long-prompt reads.
 
-Neither came from one trick. Each was a ladder of 10-15 measured levers, plus as many ideas that were tried and dropped. The skill is the loop that produced them, with the ladders written out as worked examples.
+A third tuned the same LLM server on a consumer desktop: AM4, two Tesla P100s, PCIe 3.0 x8 from the CPU and x4 from the chipset, no card-to-card transfers. One chat went from about 86 to 140 tok/s and eight chats from about 224 to 298 (the starting figures come from an earlier benchmark). Its parts, wiring and current results are in [builds/](builds/README.md).
+
+None came from one trick. Each was a ladder of 10-15 measured levers, plus as many ideas that were tried and dropped. The skill is the loop that produced them, with the ladders written out as worked examples.
 
 ## What's inside
 
@@ -24,6 +26,9 @@ references/
   levers-llm-serving.md                   LLM serving: decode vs prefill, experts, KV placement, drafting, VRAM budget
   case-study-video-generation.md          LTX-2.5 on 2× T10, step by step, with what was dropped
   case-study-llm-serving.md               GGUF serving on 2× T10, step by step
+  case-study-llm-serving-p100.md          the same server on 2× P100 in an AM4 desktop, without P2P
+builds/                                   whole machines by tier: parts, link topology, settings, dated results
+  consumer-am4-2x-p100.md                 AM4, 2× P100, PCIe 3.0 x8 (CPU) + x4 (chipset)
 templates/
   lever-ledger.md                         one row per idea, with a filled example
   results-entry.md                        how to write up a lever so others can reuse the number

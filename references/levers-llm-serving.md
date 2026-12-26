@@ -1,6 +1,6 @@
 # Lever catalogue: LLM serving on older or smaller GPUs
 
-Options per part of a serving stack, with what each gave in real runs. Most numbers come from a GGUF-serving fork of SGLang on 2× Turing T10 (100 W) and 2-4× Pascal P100, and from llama.cpp on the same cards. Models were MoE (Qwen-family 35B-A3B and a larger "Flash-Next" MoE) and dense 8B-27B. Use this after the stage breakdown. Don't apply it top to bottom.
+Options per part of a serving stack, with what each gave in real runs. Most numbers come from a GGUF-serving fork of SGLang on 2× Turing T10 (100 W) and 2-4× Pascal P100, and from llama.cpp on the same cards. Rows marked *AM4* come from a desktop build with two P100s on PCIe 3.0 x8 and x4, no P2P, 175 W ([build page](../builds/consumer-am4-2x-p100.md), [case study](case-study-llm-serving-p100.md)). Models were MoE (Qwen-family 35B-A3B and a larger "Flash-Next" MoE) and dense 8B-27B. Use this after the stage breakdown. Don't apply it top to bottom.
 
 ## Contents
 
@@ -64,6 +64,9 @@ Work out what the hardware allows before tuning, and report progress as a share 
 | top-k key selection in two kernels instead of torch gemm + topk + sort | 96 → 14 ms a layer at 131k | deterministic top-k |
 | llama.cpp: larger micro-batch for prompts (`-ub 4096`) | reading 499 → 621 tok/s; writing ~4% slower | it takes VRAM from the expert cache |
 | fuse elementwise epilogues around cuBLAS GEMMs you can't beat | +1.8% on 8k prefill | one pass replaced three torch kernels and two big intermediates |
+| *AM4:* fp16-pair kernels on Pascal for prompt experts and 8-bit dense layers | 24k read 1,081 → 1,304 tok/s | no measurable text loss over 65k tokens; sums fold to fp32 every 128 columns |
+| *AM4:* free big tensors early so a larger chunk fits | peak 192 → 120 KiB a token; 2,048 → 3,072-token chunks took the first word of a ~5k follow-up at ~110k from 4.46 to 3.85 s | without the memory fix the same chunk size starved the hot cache, and writing fell from 194 to 122 tok/s |
+| *AM4:* don't re-encode the whole chat on the CPU every turn | first word 5.22 → 4.46 s at ~110k tokens | invisible in a GPU profile |
 
 ## 5. MoE experts and placement
 
@@ -98,6 +101,9 @@ When the model does not fit in VRAM:
 | cut-vocabulary draft head (first 80-130k rows) | +2-7% | check acceptance across languages; too small a cut drops tokens |
 | drafting with many chats | loses | turning it off above N chats did not pay either: the gated steps were slower than no MTP |
 | sampled (probabilistic) acceptance at temperature > 0 | +12-20% in one engine | temperature-0 benchmarks hide it |
+| *AM4:* cap the tokens verified per step over all chats (16), not per chat | one-chat edits 109 → ~180 tok/s with 8 chats still allowed | 8 wide at 1-2 chats, 4 at 4, 2 at 8. Reserving 8 chats × 8 tokens left the KV hot cache with 8 tokens a layer, or ran out of memory |
+| *AM4:* 3 MTP drafts with one chat, when there is nothing to copy | part of 105 → 127 tok/s, with other kernel changes | contradicts the rows above and below: it won here once an extra verify row was cheap. A fixed 3 (130-137) beat 4 with a probability cut-off (119-122) |
+| *AM4:* score only the first 98,304 token ids in the draft head | misses 0.03% of code and 0.14% of English tokens | check the cut applies: an earlier one was compared with one card's share of the matrix and never took effect on two cards |
 | sweep draft length for each chat count and context length | on Pascal, 2 MTP steps accepted 2.6-2.8 tokens yet ran 4-25% slower than 1 | judge by tok/s, not acceptance; the best length changes with load |
 
 Benchmark text flatters drafting: greedy long stories accepted 95-100%. Use real chats and edits.
@@ -108,6 +114,8 @@ Benchmark text flatters drafting: greedy long stories accepted 95-100%. Use real
 - **Most in-server all-reduce time was one card waiting for the other.** Measure skew first.
 - **Fuse the all-reduce with the next op** (residual mix, RMSNorm) to save launches.
 - **No rank may branch on its own GPU event query.** Ranks that pick draft widths from their own timings can disagree and hang the next collective. Let rank 0 decide and broadcast.
+- **No P2P? Replace the small all-reduce (*AM4*).** Two cards swapping sequence-tagged 16-byte vectors through shared system RAM took 11.9 µs at 8 KB against NCCL's 22.1, and one-chat writing rose 19.5% (90 → 107 tok/s), five times what the microbenchmark predicted. Bit-identical to NCCL over 447,222 real all-reduces per card. PCIe does not guarantee that a 16-byte store arrives whole, so keep a verify mode and a timeout.
+- **For prompts, hide the exchange (*AM4*).** Work that runs row by row (residual mixers, norms) needs only half the rows on each card. Send rows on the copy engines while the other half computes, instead of stopping for an 8 MB all-reduce after every block (4.8 ms through system RAM).
 - **More cards behind a shared x4 uplink were slower:** 2 / 3 / 4 cards gave 115 / 110 / 96 tok/s.
 
 ## 9. Scheduling and batching
@@ -118,9 +126,13 @@ Benchmark text flatters drafting: greedy long stories accepted 95-100%. Use real
 | short gather wait (20 ms) before a prompt chunk, for models where small chunks cost almost as much as large ones | 2 × 500 tokens read 300 → 562 tok/s; costs a lone prompt ~0.03 s |
 | interleave K decode steps between prompt chunks | without it a long document froze all chats (0.1 tok/s, 79 s gap); K = 32: 31 tok/s, 1.8 s gap |
 | chunk size | sets the longest chat gap (0.9 / 1.7 / 3.2 s at 1024 / 2048 / 4096) |
+| *AM4:* K = 16 / 24 / 32 with 8 chats of 60k, each getting 5k new tokens | first word 19.9 / 20.9 / 21.7 s; writing while others read 11.5 / 17.1 / 22.1 tok/s a chat; all done 41.9 / 42.0 / 42.7 s. With 6-8 chats joining and leaving, the first word moved more: 9-10 / 17 / 23-25 s |
+| *AM4:* smaller chunks when many chats are active, switched live | works, but 8 chats finished in 45.4 s against 41.9 s for a fixed 3,072 |
 | mixed prefill + decode batches | removed the freeze but not the crawl; left off |
 | several long prompts at once (llama.cpp) | total reading 6-17% slower than one at a time; the last of four started after 110-119 s |
 | prefix (radix) cache | check that it hits: the server's cached-token count should be > 0 on a repeated prefix. Hybrid models may checkpoint state only at request ends, so the first repeat of a long document with a new question read it all again (1M tokens: 1,209 s to first token) |
+| *AM4:* send a shared system prompt once, alone, before starting the agents | 8 agents on a 98k prompt: first turn 381 → 178 s, warm-up included. Started together, 2-7 of them each read it in full, because nothing was published until the first answer ended |
+| *AM4:* save a hybrid model's state at the fork that prompts share, not at the end of a resent prompt | repeat of an 8-agent turn after eviction: 0% → 73% cached, 69-71 → 22-23 s |
 
 ## 10. VRAM budget
 
@@ -151,4 +163,6 @@ On 15-16 GB cards, VRAM is the constraint behind half the settings.
 - **Check the text in every speed benchmark.** A drafting bug produced "!!!!" with perfect acceptance.
 - **Restart the server between benchmark lines when drafting from n-grams.** llama.cpp's n-gram lookup keeps what it learned across requests, so a later line drafts from earlier answers.
 - **Small prompt sets give false regressions.** 12 prompts showed a repeatable 2% loss that was batch grouping changed by rounding; 64 prompts showed none.
+- **Ask enough questions before calling a regression.** One "list ten facts in order" question at 116k scored 7 against 10 for new and old code. Twenty questions each scored 181 and 173 of 200.
+- **Check that the test runs the new path.** Requests of 160 tokens were too short for one new kernel and rarely the right width for another, so a clean score said little.
 - **KV route consistency:** with KV in RAM a prompt's first chunk may read fp16 K/V and later ones q8_0. A "before" switch must reproduce the old route for both.

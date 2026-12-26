@@ -4,12 +4,13 @@ The skill gets better with every port to hardware it hasn't seen. Results that c
 
 ## What to contribute
 
-1. **A case study** (`references/case-study-<workload>-<hardware>.md`). A port you did, written as a ladder: the baseline, each lever with before/after numbers and the clock it ran at, accuracy checks, and what you tried and dropped. Follow the shape of the two existing case studies. Partial ladders are fine.
-2. **Rows for the lever catalogues** (`references/levers-*.md`). One lever, what it gave, on what hardware, and its caveats. If your result contradicts a row, add yours beside it rather than replacing it, with conditions for both.
-3. **Hardware notes** (`references/hardware.md`). Feature gaps, silent fallbacks in a library, power or thermal behaviour, PCIe or BIOS traps, measured peaks for a card.
-4. **Measurement traps** (`references/measurement.md`). Something that fooled you, with the numbers that showed it.
-5. **Scripts** (`scripts/`). Small, dependency-light, with a docstring that says why the tool exists. A new script should need only Python and PyTorch, or a common system tool.
-6. **Fixes to `SKILL.md`.** Keep it short; it is loaded into an agent's context every time the skill triggers. Detail belongs in the references.
+1. **A case study** (`references/case-study-<workload>-<hardware>.md`). A port you did, written as a ladder: the baseline, each lever with before/after numbers and the clock it ran at, accuracy checks, and what you tried and dropped. Follow the shape of the existing case studies. Partial ladders are fine.
+2. **A build page** (`builds/<tier>-<platform>-<cards>.md`). What a whole machine does today: parts, link topology, settings, dated results. See [builds/README.md](builds/README.md).
+3. **Rows for the lever catalogues** (`references/levers-*.md`). One lever, what it gave, on what hardware, and its caveats. If your result contradicts a row, add yours beside it rather than replacing it, with conditions for both.
+4. **Hardware notes** (`references/hardware.md`). Feature gaps, silent fallbacks in a library, power or thermal behaviour, PCIe or BIOS traps, measured peaks for a card.
+5. **Measurement traps** (`references/measurement.md`). Something that fooled you, with the numbers that showed it.
+6. **Scripts** (`scripts/`). Small, dependency-light, with a docstring that says why the tool exists. A new script should need only Python and PyTorch, or a common system tool.
+7. **Fixes to `SKILL.md`.** Keep it short; it is loaded into an agent's context every time the skill triggers. Detail belongs in the references.
 
 ## Rules for numbers
 

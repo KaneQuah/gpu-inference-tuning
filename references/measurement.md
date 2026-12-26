@@ -39,12 +39,15 @@ At a fixed power cap, anything that uses power lowers the clock for everything e
 - Time at the real shapes. GEMM tile choice, attention block choice and occupancy all change with shape. The best int8 GEMM tile for one shape was the worst for another.
 - When a pipeline stage is a mix of things, split it: linears, attention, collectives, elementwise ops. The elementwise share is usually what nobody looked at.
 - Profile only steady-state calls, and confirm categories from kernel names (`hardware.md` §7).
+- **Split generation speed into tokens per step × steps per second.** With drafting, tok/s hides which one moved. An engine that was slower overall had the same step time as its rival at equal width; the gap was in its draft passes.
+- **To compare engines, trace them unmodified.** A small CUPTI library loaded through `CUDA_INJECTION64_PATH` records every kernel and copy without a rebuild. Give each moment to one part so the parts add up to wall time, and check that traced speed is close to untraced. CUPTI timed only the last 1 MiB of large copies on Pascal, so check those against bytes over link speed.
 - Sanity-check a microbenchmark against its hardware limit before trusting it. A peer-copy benchmark ran at half the link's speed because both directions were issued on one stream, and for a while the ledger said copy engines lost to NCCL.
 
 ## 4. Real inputs, not random ones
 
 - **Activations.** Random latents drove a VAE decoder's activations harder than real ones: int8 GEMMs gave 50 dB from fp32 on a random latent and 64 dB on a real one. Quantization error, outlier channels and overflow all depend on the real distribution.
 - **Attention.** A kernel benchmarked on random keys showed a key-count limit (24,576) past which tensor cores lost. On real prompts neighbouring rows share keys, and tensor cores won at every length.
+- **Fresh prompts for every timed run.** A benchmark that sent each prompt twice made one engine look up to 2× faster the second time. A fixed seed let a multi-agent test reuse the cache its previous run had filled.
 - **Prompts.** Speed of speculative decoding, caches and routing depends on the text. Benchmark on the workload you will serve: edits, long documents, chats.
 - **Capture once, reuse.** Save real intermediate tensors from one run (`torch.save`) and run microbenchmarks and accuracy tests on them. Keep a random case as well, but don't let it set thresholds alone.
 

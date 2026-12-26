@@ -136,6 +136,11 @@ Read `references/measurement.md` before the first benchmark. The short version:
 
 - `references/case-study-video-generation.md`: LTX-2.5 text-to-video on 2× T10, 220 → 76 s in two passes. Every step with its numbers, the order they came in, and what was dropped. The second pass, by a fresh session following this skill, shows where power-bound stages stop the big levers.
 - `references/case-study-llm-serving.md`: SGLang with GGUF models on 2× T10. Turing fixes, int8 experts, KV in host RAM with a hot cache, and drafting.
+- `references/case-study-llm-serving-p100.md`: the same fork on 2× P100 in a consumer desktop without P2P. Rebuilding the card-to-card exchange, drafting, prompt reading, and porting from faster engines after tracing them.
+
+## Builds
+
+`builds/` has one page per whole machine, by tier (consumer, workstation, server): parts, link topology, settings and dated results. Look there for a machine like the user's before estimating what theirs can do, and to see which limits come from the platform rather than the card.
 
 ## Skills to hand off to
 

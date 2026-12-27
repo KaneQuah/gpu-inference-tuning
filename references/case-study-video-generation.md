@@ -4,6 +4,8 @@ A 5 s, 704×1280, 121-frame clip with audio, generated in ComfyUI with a 22B aud
 
 The first pass took the clip to 83.7 s. A second pass, by a fresh session that had only this skill and the project's notes, took it to 75.3-76.7 s cold and 63-64 s warm, and showed why the remaining large ideas could not pay (section 6).
 
+To time the same graph on your own cards, stage by stage: [docs/reproduce-t10.md](https://github.com/KaneQuah/ComfyUI-P100-TensorParallel/blob/t10/docs/reproduce-t10.md) in the port's repository.
+
 ## Contents
 
 1. How the work was planned

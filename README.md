@@ -11,6 +11,8 @@ A third tuned the same LLM server on a consumer desktop: AM4, two Tesla P100s, P
 
 None came from one trick. Each was a ladder of 10-15 measured levers, plus as many ideas that were tried and dropped. The skill is the loop that produced them, with the ladders written out as worked examples.
 
+**Check the numbers on your own cards.** The video port has a runner that times the graph cold and warm and prints every stage with each card's clock: [docs/reproduce-t10.md](https://github.com/KaneQuah/ComfyUI-P100-TensorParallel/blob/t10/docs/reproduce-t10.md) (a clean clone following it gave 72.4 s cold, 60.1 s warm). The LLM serving settings and benchmarks are in [docs/pascal/T10.md](https://github.com/KaneQuah/sglang-p100/blob/t10/docs/pascal/T10.md). Timing reports from other cards are welcome as issues there; the video repo has a template for them.
+
 ## What's inside
 
 ```

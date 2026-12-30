@@ -74,6 +74,7 @@ For every stage, write the options next to what is used now, with:
 - **The ceiling.** What would this stage cost if it ran at the card's peak? Use FLOPs over peak, bytes over bandwidth, collective bytes over measured link bandwidth, or disk bytes over read speed. A stage far above its ceiling is a candidate; one near it needs a different algorithm, not tuning. Under a power cap, use throughput per MHz times the stage's busy clock, since a GEMM loop's "sustained peak" can sit below what GEMMs reach inside a real block (`references/hardware.md` §1). For LLM serving, `references/levers-llm-serving.md` §1 has the arithmetic: decode bytes per token (experts, KV and drafting included) and prefill FLOPs.
 - **The expected gain** in seconds of the whole run, not percent of the stage. For a lever aimed at one cost, bound it first: remove that cost (wrong output, real timing) and time what is left. No lever on that cost can save more.
 - **Whether the stage is power-bound.** Power at the cap with utilization near 100% for the whole stage (`scripts/monitor_summary.py` lists these stretches). There, time follows energy: rank levers by work removed, not work hidden, and prove overlap or concurrency levers in the full run (`references/hardware.md` §4).
+- **Whether a small kernel is waiting.** One far from both ceilings (arithmetic and bandwidth), with power well below the cap, is probably waiting on memory latency or on its slowest block. Before tuning its arithmetic, check whether weights can load before the input arrives and whether barriers can go. On a P100 this took about a quarter to a third off kernels that were already tuned (`references/kernels.md` §7).
 - **The cost** of the change, and its risk to accuracy.
 - **Whether it changes the math.** A lever that leaves values bit-identical (caching, I/O, scheduling, launch order) can be checked exactly. A lever that changes rounding needs an accuracy gate.
 
@@ -129,7 +130,7 @@ Read `references/measurement.md` before the first benchmark. The short version:
 
 - `references/levers-generation.md`: diffusion, image and video pipelines. Denoiser linears and attention, multi-card splits, text encoders, VAEs, loaders, file I/O.
 - `references/levers-llm-serving.md`: LLM serving. Prefill against decode, quantized experts, KV placement, speculative decoding, VRAM budgeting, accuracy checks.
-- `references/kernels.md`: writing and tuning kernels. Fusion, quantization fused into producers, rounding order, launch order and L2, occupancy, and bottlenecks found by ablation.
+- `references/kernels.md`: writing and tuning kernels. Fusion, quantization fused into producers, rounding order, launch order and L2, occupancy, hiding memory latency, and bottlenecks found by ablation.
 - `references/hardware.md`: architecture feature table, power and thermal behaviour, PCIe and host-RAM traps.
 
 ## Worked examples

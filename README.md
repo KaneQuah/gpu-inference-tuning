@@ -7,7 +7,7 @@ It comes from real ports. Two were to a pair of 100 W Tesla T10s (Turing):
 - **Text-to-video** (LTX-2.5 in ComfyUI): 220 s → 76 s per 5 s clip, in two passes. The same clip took 255 s on four P100s.
 - **LLM serving** (an SGLang fork serving GGUF): 6.5 → 40 tok/s on a MoE that doesn't fit on the cards, plus 30-50% faster long-prompt reads.
 
-A third tuned the same LLM server on a consumer desktop: AM4, two Tesla P100s, PCIe 3.0 x8 from the CPU and x4 from the chipset, no card-to-card transfers. One chat went from about 86 to 140 tok/s and eight chats from about 224 to 298 (the starting figures come from an earlier benchmark). Its parts, wiring and current results are in [builds/](builds/README.md).
+A third tuned the same LLM server on a consumer desktop: AM4, two Tesla P100s, PCIe 3.0 x8 from the CPU and x4 from the chipset, no card-to-card transfers. One chat went from about 86 to 140 tok/s and eight chats from about 224 to 298 (the starting figures come from an earlier benchmark). A second pass, which hides memory latency inside the small kernels, cut a four-token writing step from 17.8 to 15.5 ms with its last kernel alone. Its parts, wiring and current results are in [builds/](builds/README.md).
 
 None came from one trick. Each was a ladder of 10-15 measured levers, plus as many ideas that were tried and dropped. The skill is the loop that produced them, with the ladders written out as worked examples.
 

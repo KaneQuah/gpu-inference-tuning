@@ -10,7 +10,7 @@ For when a stage is far from its ceiling and library kernels don't help: they ar
 4. Rounding order and accuracy gates
 5. Finding the bottleneck without a profiler (ablation)
 6. Launch order and L2 reuse
-7. Occupancy, registers and barriers
+7. Occupancy, registers, barriers and waits
 8. Testing kernels
 9. Integration patterns
 10. Iterating on one kernel
@@ -95,13 +95,19 @@ When neighbouring blocks share inputs (windowed attention, convolutions, stencil
 - Turn it on only where the overlap is large. With small windows (3×5×5) the same order cost ~2%.
 - Estimate first: resident CTAs × bytes each streams, against the L2 size (4 MiB on a T10). If the working set is far larger whatever the order, the gain is limited.
 
-## 7. Occupancy, registers and barriers
+## 7. Occupancy, registers, barriers and waits
 
 - FlashAttention-style kernels on sm_75 use ~230-250 registers per thread, which allows 2 CTAs of 4 warps per SM.
 - **More CTAs per SM** (forcing 168 registers, with a small spill) gave the same speed.
 - **Bigger CTAs** (8 warps, 128 queries, 36% fewer key loads per query) were slower (0.94×), even with a higher clock: one CTA per SM means every `__syncthreads` stalls the whole SM. Two CTAs let one compute while the other waits.
 - **No `cp.async` before sm_80.** Global-to-shared copies go through registers, and prefetch registers compete with accumulators. Double-buffered shared memory with one barrier per chunk is the next step there, if two CTAs still fit (use swizzled rows instead of padding to save space).
 - **Turing has `ex2.approx.f16x2`.** For softmax probabilities that end up in fp16 anyway it is a candidate, but it gave nothing where the kernel was load-bound.
+
+**Small decode kernels mostly wait.** With few rows, a block spends its time on memory latency and on the slowest other block. Two changes took about a quarter to a third off P100 kernels that were already tuned (from [404 Engine](https://github.com/junkgpulab/404-engine), MIT; numbers in the [P100 case study](case-study-llm-serving-p100.md#4-second-pass-hiding-memory-latency)):
+
+- **Load early.** Weight addresses don't depend on the input's values, so request the next weights into registers while the current ones are in use, and before the input has arrived.
+- **Replace grid barriers with marked words.** Fill the result buffer with a NaN pattern the arithmetic never produces. Consumers poll the words they need. Stages can then share one launch, and early blocks move on.
+- **Guard it:** a bounded poll that traps, a real volatile load inside the loop (check the generated code), results rewritten if they carry the marker's bits, and a stress test with changing launch sizes. All blocks must be resident at once, or a waiting block can hold the SM that its producer needs.
 
 ## 8. Testing kernels
 

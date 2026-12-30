@@ -4,6 +4,8 @@ Two datacenter cards in an ordinary desktop: one on the CPU's lanes, one behind 
 
 **Results as of 26 December 2026:** 140 tok/s writing with one chat, 218-227 tok/s on code edits, 298 tok/s in total with eight short chats.
 
+**Newer code, 30 December 2026 (test copy, other prompts):** 137-152 tok/s on prose, 213-219 on code and 304 on a file edit with one chat. See section 4.
+
 How it got there: [case-study-llm-serving-p100.md](../references/case-study-llm-serving-p100.md).
 
 ## Contents
@@ -113,6 +115,21 @@ Each chat holds 60k cached tokens and gets about 5,000 new ones. All are sent at
 
 On the live server, eight chats of 25k-37k tokens finished three turns in 173 s with no errors. Their first words came after 13.0 s and 11.0 s on average in turns 2 and 3.
 
+### Newer kernels, 30 December 2026 (test copy)
+
+After the [second pass](../references/case-study-llm-serving-p100.md#4-second-pass-hiding-memory-latency): streamed expert kernel, joined mixer kernel, draft count by accept rate. The prompts differ from the tables above, so don't read the difference as the gain. All defaults, one server start.
+
+| test | result |
+|---|---|
+| prose, 1 chat | 137-152 tok/s |
+| code, 1 chat | 213-219 tok/s |
+| file edit, 1 chat | 304 tok/s |
+| 4 chats, second turn, total | 222 tok/s |
+| 29,847-token prompt | read at 1,673 tok/s, 3 of 3 planted codes found |
+| lowest free VRAM on the two cards | 52 / 12 MiB, 2 allocation failures recovered |
+
+Eight chats and the comparison in section 5 have not been repeated on this code.
+
 ## 5. Against two other P100 engines
 
 Same machine, same model files, same prompts, 175 W, P2P off for all three. [Project Neo](https://github.com/JahadTK/Project-Neo) 1.0.0 and [Scream-P100](https://github.com/Megla123/Scream-P100) are engines written for P100s.
@@ -158,3 +175,4 @@ One row per state of the running server. The first row used a benchmark that rep
 | 25 Dec 2026, starting point | 86 | 224 | 92 | 1,043 |
 | + shared-RAM all-reduce, hot-cache spare 950 → 750 | 108 | 244 | 109 | 1,053 |
 | 26 Dec 2026, new kernels, wider drafting, 3,072-token chunks | **140** | **298** | **225** | **1,813** (test copy) |
+| 30 Dec 2026, streamed and joined kernels (test copy, not live; other prompts) | 137-152 prose, 213-219 code | not run | 304 | 1,673 at 30k |

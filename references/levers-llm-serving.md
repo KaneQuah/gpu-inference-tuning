@@ -52,6 +52,8 @@ Work out what the hardware allows before tuning, and report progress as a share 
 | lower-bit quants | not faster per weight | every type cost about 8-9 effective bits per weight in the kernels; Q4_K_XL decoded faster than IQ3_S |
 | small kernels with too few blocks | n-gram layer 77 → 13.5 µs on 32 blocks instead of 4 | check the grid size of every kernel under 100 µs |
 | fp16 math in decode | ±noise | bandwidth-bound |
+| *AM4:* load weights before the input is ready, and pass results through marked words instead of barriers | expert kernel 117-134 → 81-87 µs at 4 rows; writing step -7% | from 404 Engine (MIT). Method and traps: [kernels.md](kernels.md) §7 |
+| *AM4:* join combine, mix and the next projections in one launch the same way | 74 → 52 µs at 4 rows; step of 4 tokens 17.8 → 15.5 ms, code +11-13% | 1-4 rows only; nothing for 8-wide edits or four chats |
 
 ## 4. Prefill (reading): compute
 
@@ -103,6 +105,7 @@ When the model does not fit in VRAM:
 | sampled (probabilistic) acceptance at temperature > 0 | +12-20% in one engine | temperature-0 benchmarks hide it |
 | *AM4:* cap the tokens verified per step over all chats (16), not per chat | one-chat edits 109 → ~180 tok/s with 8 chats still allowed | 8 wide at 1-2 chats, 4 at 4, 2 at 8. Reserving 8 chats × 8 tokens left the KV hot cache with 8 tokens a layer, or ran out of memory |
 | *AM4:* 3 MTP drafts with one chat, when there is nothing to copy | part of 105 → 127 tok/s, with other kernel changes | contradicts the rows above and below: it won here once an extra verify row was cheap. A fixed 3 (130-137) beat 4 with a probability cut-off (119-122) |
+| *AM4:* 1 MTP draft instead of 3 while under 70% of recent drafts were right | prose +1 to +30%, code and edits unchanged | a limit of 80% slowed code by ~6% |
 | *AM4:* score only the first 98,304 token ids in the draft head | misses 0.03% of code and 0.14% of English tokens | check the cut applies: an earlier one was compared with one card's share of the matrix and never took effect on two cards |
 | sweep draft length for each chat count and context length | on Pascal, 2 MTP steps accepted 2.6-2.8 tokens yet ran 4-25% slower than 1 | judge by tok/s, not acceptance; the best length changes with load |
 

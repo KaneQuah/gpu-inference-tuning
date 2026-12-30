@@ -9,10 +9,11 @@ Parts, settings and current results are on the [build page](../builds/consumer-a
 1. Planning
 2. The ladder
 3. Steps in detail
-4. Traps that cost the most time
-5. Rejected
-6. What is left
-7. What generalizes
+4. Second pass: hiding memory latency
+5. Traps that cost the most time
+6. Rejected
+7. What is left
+8. What generalizes
 
 ## 1. Planning
 
@@ -82,7 +83,66 @@ Rows are checkpoints of a moving code base, one server each, so a row's gain bel
 - **A resent prompt was never shared again.** Hybrid models can resume only where a recurrent state was saved. After eviction, each agent's reread saved its state at the end of its own prompt, where no other agent passes. Saving it at the deepest fork took a repeat of eight agents' first turn from 0% cached in 69-71 s to 73% in 22-23 s.
 - **Several agents starting at once each read the shared prompt,** because nothing is published until the first answer ends: 2-7 full reads. Sending the shared prompt once by itself first took turn 1 at 98k from 381 to 178 s, with no code change.
 
-## 4. Traps that cost the most time
+## 4. Second pass: hiding memory latency
+
+Three days after the ladder above, the small decode kernels were still the largest part of a writing step. A third P100 engine, [404 Engine](https://github.com/junkgpulab/404-engine) (MIT, read at commit 373bc238), publishes much shorter steps for the same model. It was read, not built or run here. Its fastest path needs card-to-card copies, which this board corrupts, so only the ideas that work without them were ported.
+
+### The insight: the card was waiting, not computing
+
+A decode kernel reads little data per block, so the time goes to waits more than to arithmetic or raw bandwidth. The older kernels waited in two places:
+
+- **On memory, after the input was ready.** Each block took its input, asked for its weights, then sat through the full memory latency.
+- **On the slowest block.** A grid barrier or a kernel boundary between two stages holds every block until the last one is done.
+
+Neither wait is needed:
+
+1. **Ask for the weights before the input exists.** Which weights a dense product needs does not depend on its input. Load the next ones into registers while the current ones are in use. For routed experts this holds from the moment the router has picked.
+2. **Pass results by data, not by barrier.** Every word of a result buffer starts as a marker value, a NaN pattern that the card's arithmetic never produces. A consumer polls the words it needs and goes on when they have landed. The next launch uses the other half of the buffer while this half is cleared.
+3. **Then join the stages.** Without a barrier between them, stages that were separate launches fit in one. Blocks that finish early start on the next stage, and the launch gaps go too.
+
+The weights and the formulas stay the same. Only the order of waiting changes.
+
+### What it gave
+
+Both kernels take one block per SM on all 56 SMs. Microseconds on the card, from microbenchmarks; for the experts, "before" is whichever older kernel served that row count:
+
+| kernel | 1 row | 2 rows | 4 rows | 8 rows |
+|---|---|---|---|---|
+| experts, before | 71-73 | 86-99 | 117-134 | 168-204 |
+| experts, streamed | 48-50 | 60-66 | 81-87 | 129-146 |
+| combine + mix + recurrent projections, separate | 64 | 73 | 74 | |
+| the same, joined | 45 | 48 | 52 | |
+
+In the server, one chat, each change against the code just before it:
+
+| change | writing step | code | file edit | prose |
+|---|---|---|---|---|
+| streamed experts (1-8 rows) | 19.7-20.0 → 18.4-18.6 ms | 161-177 → 178-185 tok/s | 280 → 306 | 102-109 → 111-115 |
+| joined mixer (1-4 rows) | 4 tokens: 17.8 → 15.5 ms; 2 tokens: 12.4 → 10.3 ms | 185-191 → 209-213 | 303 → 305 | texts differ, compare the step times |
+
+One start per setting, median of 6 runs a prompt for the first row and 3 for the second. The two rows used different step measures, so don't chain them. Edits run 8 rows wide, which the joined mixer does not take. Four chats rose from 223 to 250 tok/s with the streamed experts, and gained nothing from the joined mixer.
+
+**Accuracy.** Largest error of the streamed experts against fp32: 2.0-2.2e-4 (older kernels 0.6-1.8e-3). Joined mixer against fp64: 2.1-2.3e-4 (separate kernels 2.7-6.6e-4). 40,000 launches of changing sizes gave the same bits every time. GSM8K with the streamed experts: 99 of the first 100.
+
+### Draft count by accept rate
+
+Also from 404 Engine, and not a kernel change. Three MTP drafts always is wrong for prose, where most miss. The drafter now takes one while under 70% of its recent drafts were right. Four prose prompts went from 115 / 117 / 126 / 95 to 125 / 124 / 128 / 124 tok/s; code and edits did not move. A limit of 80% slowed code by about 6%.
+
+### Together
+
+The merged code, all defaults, one chat: **prose 137-152, code 213-219, file edit 304 tok/s**, with steps of 10.7 / 15.5 / 25.6 ms at 2 / 4 / 8 tokens. Four chats wrote 222 tok/s in total, in a different test from the 250 above. A 29,847-token prompt read at 1,673 tok/s. These prompts are not the ones in section 2, so the two sets of tok/s don't compare.
+
+**The cost is headroom:** free VRAM fell to 12 MiB on one card during the long prompt, with two allocation failures the server recovered from. The code before this pass ran as low. Eight chats with long prompts have not been run on it.
+
+### Doing this safely
+
+- **A missing write hangs the card.** Bound the polling loop and trap when it runs out.
+- **Real results can carry the marker's bits.** Rewrite such a value to another NaN before storing it.
+- **Check that the poll reads memory.** The compiler moved a volatile-looking load out of the loop, so the block looked at the same old words forever. An inline `ld.volatile` fixed it.
+- **Watch the stack.** Indexing the kernel's arguments as an array put 128 bytes on the stack. Plain conditionals brought it to 0.
+- **Stress with changing sizes.** Races and stale halves of the buffer show up between launches of different widths, not in one repeated launch.
+
+## 5. Traps that cost the most time
 
 - **The hot cache starves quietly.** Two levers left it with 8 tokens a layer. The server started, answered correctly, and wrote 10-19% slower.
 - **A kernel that passed the text tests failed its own check.** The 3-16 row expert kernel had 1.24-1.63× the error of the reference kernel, against a limit of 1.1×, while text loss over 40,880 tokens showed nothing. The cause was long fp16 sums of quants not centred on zero. Centring them and folding to fp32 every 16 values brought the mean error to 0.68e-3, half the reference kernel's 1.33e-3, for 0-5% of its speed. The slower per-op path it replaces is still more exact (about 0.30e-3).
@@ -90,7 +150,7 @@ Rows are checkpoints of a moving code base, one server each, so a row's gain bel
 - **One question is not a finding.** The new code put 7 of 10 facts in order at 116k where the original got 10. Twenty questions on each showed no difference (181 against 173 of 200).
 - **A shared benchmark seed.** A multi-agent test reused its prompts, so its second run hit (or, with the bug above, missed) a cache the first run had filled.
 
-## 5. Rejected
+## 6. Rejected
 
 | lever | result |
 |---|---|
@@ -102,18 +162,21 @@ Rows are checkpoints of a moving code base, one server each, so a row's gain bel
 | stopping a draft chain below a probability cut-off | 4 drafts with a cut-off 119-122 tok/s, against 130-137 for a fixed 3 |
 | fetching keys and values ahead on a second stream | 4.50 against 4.46 s: the waits went, other work slowed |
 | smaller chunks when many chats are active (live switch) | 45.4 against 41.9 s for 8 chats. It works, but fixed 3,072 is better |
+| streaming the recurrent step too (second pass) | not built: at most about 2.5% of a step (estimate) |
 
-## 6. What is left
+## 7. What is left
 
 - **16 tokens per step for edits:** two of three edits ran about 10% faster, but it takes VRAM from the hot cache.
-- **Three MTP drafts with 2-4 chats.** Only one chat uses them today. Not measured.
+- **The second pass on other models.** Both new kernels are written for this model's expert sizes and weight types. Other MoE models on the fork still run their older kernels.
+- **Three MTP drafts with 2-4 chats.** Only one chat used them in the ladder. Not measured.
 - **A smaller spare** to give the hot cache back what 3,072-token chunks took. Estimated at +8% or more with eight chats writing.
 - **Skipping the MTP pass while copying:** about 2% on edits (estimate).
 
-## 7. What generalizes
+## 8. What generalizes
 
 - **On a consumer board, look at the exchange first.** Settings gained nothing here. Replacing the small all-reduce gave +19.5%.
 - **Split speed into tokens per step and ms per step** before choosing between drafting and kernels.
 - **Trace a faster engine on your own machine** if there is one. A gap in ms per part, with the function that closes it, beats guessing. Credit what you port and keep its licence.
+- **Look for waits before arithmetic in small kernels.** Loading weights before the input arrives and replacing barriers with marked words took about a quarter to a third off kernels that had already been tuned.
 - **Find what sets the peak before trading memory.** Freeing a few tensors early made a rejected lever (larger chunks) win.
 - **A fixed setting can beat an adaptive one.** Measure the switch against the best fixed value at every load, not against the old default.

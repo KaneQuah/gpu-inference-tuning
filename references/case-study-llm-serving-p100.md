@@ -98,7 +98,8 @@ Neither wait is needed:
 
 1. **Ask for the weights before the input exists.** Which weights a dense product needs does not depend on its input. Load the next ones into registers while the current ones are in use. For routed experts this holds from the moment the router has picked.
 2. **Pass results by data, not by barrier.** Every word of a result buffer starts as a marker value, a NaN pattern that the card's arithmetic never produces. A consumer polls the words it needs and goes on when they have landed. The next launch uses the other half of the buffer while this half is cleared.
-3. **Then join the stages.** Without a barrier between them, stages that were separate launches fit in one. Blocks that finish early start on the next stage, and the launch gaps go too.
+3. **Then join the stages.** Without a barrier between them, stages that were separate launches fit in one. Blocks that finish early start on the next stage. The gaps between launches were only about 0.9 µs each here, against 22 µs saved by the joined mixer at 4 rows, so most of the gain must be the start-up and tail inside each kernel. That is an inference: the parts were not timed separately.
+4. **Share the work by ticket.** In both kernels, warps draw later pieces of work from a counter, so one that finishes early takes more.
 
 The weights and the formulas stay the same. Only the order of waiting changes.
 
@@ -131,6 +132,8 @@ Also from 404 Engine, and not a kernel change. Three MTP drafts always is wrong 
 ### Together
 
 The merged code, all defaults, one chat: **prose 137-152, code 213-219, file edit 304 tok/s**, with steps of 10.7 / 15.5 / 25.6 ms at 2 / 4 / 8 tokens. Four chats wrote 222 tok/s in total, in a different test from the 250 above. A 29,847-token prompt read at 1,673 tok/s. These prompts are not the ones in section 2, so the two sets of tok/s don't compare.
+
+Against the code before this pass, on the same prompts: two prose prompts 109 / 102 → 152 / 139 tok/s, two code prompts 177 / 161 → 213 / 219, the file edit 280 → 304. The prose texts differ between runs, so part of that gain is luck with drafts.
 
 **The cost is headroom:** free VRAM fell to 12 MiB on one card during the long prompt, with two allocation failures the server recovered from. The code before this pass ran as low. Eight chats with long prompts have not been run on it.
 
